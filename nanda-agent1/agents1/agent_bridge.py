@@ -195,7 +195,7 @@ def call_claude(prompt: str, additional_context: str, conversation_id: str, curr
         
         print(f"Agent {AGENT_ID}: Calling Claude with prompt: {full_prompt[:50]}...")
         resp = anthropic.messages.create(
-            model="claude-3-5-sonnet-20241022",
+            model="claude-3-5-sonnet-latest",
             max_tokens=512,
             messages=[{"role":"user","content":full_prompt}],
             system=system
@@ -220,7 +220,7 @@ def handle_message(message):
     user_input = message.content if hasattr(message, "content") else str(message)
     lower = user_input.lower()
 
-    # 如果用户说“stock”或“股票”，就触发股票查询
+    # 如果用户说“stock”或“股票”，
     if ("stock" in lower) or ("股票" in lower):
         syms = extract_stock_symbols(user_input)
         if not syms:
@@ -801,4 +801,9 @@ if __name__ == "__main__":
     print(f"Agent terminal port: {TERMINAL_PORT}")
     print(f"Message improvement feature is {'ENABLED' if IMPROVE_MESSAGES else 'DISABLED'}")
     print(f"Logging conversations to {os.path.abspath(LOG_DIR)}")
-    run_server(AgentBridge(), host="0.0.0.0", port=PORT)
+# ✅ 推荐写法：优先使用环境变量 A2A_URL，否则默认本机端口
+run_server(
+    AgentBridge(url=os.getenv("A2A_URL", f"http://127.0.0.1:{PORT}/a2a")),
+    host="0.0.0.0",
+    port=PORT
+)

@@ -1,1 +1,1 @@
-https://chat.nanda-registry.com:6900
+http://registry.chat39.com:6900

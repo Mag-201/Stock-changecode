@@ -1,4 +1,3 @@
-# agent_bridge.py
 import os
 import uuid
 import traceback
@@ -7,11 +6,14 @@ import threading
 import requests
 from typing import Optional
 from datetime import datetime
-from anthropic import Anthropic, APIStatusError
+# 还有多一些功能
 from python_a2a import (
     A2AServer, A2AClient, run_server,
     Message, TextContent, MessageRole, ErrorContent
 )
+
+
+
 # MongoDB
 from pymongo import MongoClient
 import asyncio
@@ -21,8 +23,188 @@ import base64
 import sys
 sys.stdout.reconfigure(line_buffering=True)
 
+
+import requests
+try:
+    from .stock_utils import extract_stock_symbols, get_stock_price
+except ImportError:
+    from stock_utils import extract_stock_symbols, get_stock_price
+    
+    # ---------- Multi-agent handler routing ----------
+import importlib
+
+def _canonical(agent_id: str) -> str:
+    return (agent_id or "").strip().lower().replace(" ", "_")
+
+# Map agent_id -> (module_path, function_name)
+HANDLERS = {
+    "mag-stockagent": ("agents2.stock_utils", "stock_router"),  # ← 如果你的函数不是这个名，改这里
+    "mag-helpagent":  ("agents2.helper_utils", "handle"),       # ← 如果你的 helper 入口函数叫别的，改这里
+}
+
+def _get_handler(agent_id: str):
+    mod_name, func_name = HANDLERS.get(_canonical(agent_id), ("agents2.stock_utils", "stock_router"))
+    mod = importlib.import_module(mod_name)
+    return getattr(mod, func_name)
+# ------------------------------------------------
+
+
+def call_helper_sync(prompt: str, conversation_id: str) -> Optional[str]:
+    try:
+        # 优先尝试从注册表查
+        helper_url = lookup_agent("Mag-helpagent")
+
+        # 如果没注册或查不到，就走本地端口
+        if not helper_url:
+            helper_url = "http://127.0.0.1:6001/a2a"
+
+        # 确保 URL 正确
+        if not helper_url.endswith("/a2a"):
+            helper_url = helper_url.rstrip("/") + "/a2a"
+
+        print(f"[DEBUG] calling helper at {helper_url}")
+
+        resp = requests.post(
+            helper_url,
+            json={
+                "role": "user",
+                "content": {"type": "text", "text": prompt},
+                "conversation_id": conversation_id
+            },
+            timeout=30
+        )
+        if resp.status_code != 200:
+            print(f"[DEBUG] helper returned status {resp.status_code}")
+            return None
+
+        data = resp.json()
+        try:
+            return data["parts"][0]["text"]
+        except Exception:
+            return str(data)
+    except Exception as e:
+        print(f"[DEBUG] helper sync failed: {e}")
+        return None
+
+import re, requests
+
+# 兜底：即便没导入到你的 stock_utils 也能工作
+TICKER_RE = re.compile(r"\b[A-Z]{1,5}\b")
+def _symbols(text: str):
+    raw = (text or "")
+    low = raw.lower().strip()
+
+    # 只有命令前缀 / 或 $，或出现金融相关关键词时，才提取疑似代码
+    intent_keys = (
+        "quote","price","compare","vs","news",
+        "headline","headlines","update",
+        "analyze","analysis","worth","buy","sell","hold",
+        "trend","technical","technicals","signal",
+        "报价","价格","对比","比较","新闻","头条","消息","资讯","分析","趋势"
+    )
+    if not (low.startswith(("/", "$")) or any(k in low for k in intent_keys)):
+        return []
+
+    # 保序去重
+    candidates = list(dict.fromkeys(TICKER_RE.findall(raw.upper())))
+
+    blacklist = {
+        "HTTP","HTTPS","USA","AND","THE","NEWS","PRICE","STOCK","VS","COMPARE",
+        "WORDS","SAY","IN","HI","NOW","TODAY"
+    }
+    out = [x for x in candidates if x not in blacklist and x.isalpha() and 1 <= len(x) <= 5]
+
+    # 如果不是明确命令且匹配太多，判为噪声
+    if len(out) >= 5 and not low.startswith(("/", "$")):
+        return []
+    return out
+
+
+def _price(symbol: str) -> str:
+    try:
+        import yfinance as yf
+        t = yf.Ticker(symbol)
+        hist = t.history(period="2d", interval="1d", auto_adjust=False)
+        if hist is None or hist.empty: return f"{symbol} price: N/A"
+        last = float(hist["Close"].iloc[-1])
+        out = f"{symbol} price: ${last:.2f}"
+        if len(hist) >= 2:
+            prev = float(hist["Close"].iloc[-2]); chg = last - prev
+            chgp = (chg/prev*100) if prev else 0; arrow = "▲" if chg>=0 else "▼"
+            out += f" ({arrow} ${abs(chg):.2f}, {chgp:+.2f}%)"
+        return out
+    except Exception as e:
+        return f"{symbol} price failed ({e})"
+
+
+def stock_router(prompt: str, conversation_id: str):
+    """
+    返回 str => 已由金融模块处理（价格/分析/新闻/对比）
+    返回 None => 交给 Claude 继续处理
+    """
+    text0 = (prompt or "").strip()
+    low0 = text0.lower()
+
+    # --- /query /ask 保险丝：只有正文有金融意图才接管；否则放行给 Claude ---
+    if low0.startswith("/query") or low0.startswith("/ask"):
+        body = text0.split(" ", 1)[1] if " " in text0 else ""
+        lowb = body.lower()
+        finance_intent = (
+            "quote","price","compare","vs","news","headline","headlines","update",
+            "analyze","analysis","worth","buy","sell","hold","trend",
+            "technical","technicals","signal",
+            "报价","价格","对比","比较","新闻","头条","消息","资讯","分析","趋势"
+        )
+        # 完全看不出是金融问题 → 不拦截，交给 Claude
+        if not any(k in lowb for k in finance_intent) and not lowb.strip().startswith(("$","/quote","/news","/compare")):
+            return None
+        # 有金融意图 → 用正文替换，继续走金融判定
+        text = body
+        low = lowb
+    else:
+        text = text0
+        low = low0
+
+    # --- 1) 明确的“只看价格”场景：有代码，且没有分析/新闻/对比的词 ---
+    syms = _symbols(text)
+    if syms and not any(k in low for k in (
+        "analyze","analysis","worth","trend","news","headline","headlines","compare"," vs ",
+        "分析","趋势","新闻","对比","比较"
+    )):
+        lines = [_price(s) for s in syms]
+        return "\n".join(lines)
+
+    # --- 2) 需要分析/新闻/对比：调 helper；失败就返回 None 让 Claude 接管 ---
+    if any(k in low for k in (
+        "analyze","analysis","worth","trend","news","headline","headlines","compare"," vs ",
+        "分析","趋势","新闻","对比","比较"
+    )) and syms:
+        ans = call_helper_sync(text, conversation_id)
+        if ans:
+            return ans
+
+    # --- 3) 没看出金融意图或拿不到代码 → 不处理，交给 Claude ---
+    return None
+
+
+# ★ NEW: Anthropic SDK & 异常
+try:
+    from anthropic import Anthropic
+    try:
+        # 新版 SDK 异常
+        from anthropic._exceptions import APIStatusError  # Anthropic SDK ≥ 0.30
+    except Exception:
+        # 旧版或不同路径，兜底不让崩
+        class APIStatusError(Exception): ...
+except Exception as e:
+    Anthropic = None
+    class APIStatusError(Exception): ...
+    print("[agent_bridge] WARNING: Anthropic SDK not installed. /query & LLM 回复将不可用:", e)
+
+
 # Set API key through environment variable or directly in the code
-ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY") or "your key"
+ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")  # 不再默认 "your key"
+
 
 # Toggle for message improvement feature
 IMPROVE_MESSAGES = os.getenv("IMPROVE_MESSAGES", "true").lower() in ("true", "1", "yes", "y")
@@ -176,44 +358,80 @@ def log_message(conversation_id, path, source, message_text):
             print(f"[agent_bridge] Error writing log to MongoDB: {e}")
     
     print(f"Logged message from {source} in conversation {conversation_id}")
+    # agent_bridge.py （或被它 import 的 utils 文件）
+from stock_utils import stock_router
+# 如有其他：from news_utils import news_router, from helper_utils import helper_router
+
+def _get_handler(agent_id: str):
+    # 统一兼容：去掉中横线再匹配关键字
+    key = (agent_id or "").lower().replace("-", "")
+    if "stock" in key:
+        return stock_router
+    # 可继续扩展
+    # elif "news" in key: return news_router
+    # elif "helper" in key: return helper_router
+    return lambda *_args, **_kw: None  # 默认无处理
 
 def call_claude(prompt: str, additional_context: str, conversation_id: str, current_path: str, system_prompt: str = None) -> Optional[str]:
-    """Wrapper that never raises: returns text or None on failure."""
+    """Unified Claude call with generic router support (supports mag-stockagent, etc.)"""
     try:
-        # Use the specified system prompt or default to the agent's system prompt
+        print("ROUTER:ENTRY", __file__, AGENT_ID)  # 确认当前文件和 agent 名
+
+        # --- Generic router: choose utils by AGENT_ID ---
+        try:
+            # 根据 AGENT_ID 选择对应的 handler
+            handler = _get_handler(AGENT_ID)
+            routed = handler(prompt, conversation_id)
+            if routed:
+                print("ROUTER:HIT", str(routed)[:80])
+                try:
+                    log_message(conversation_id, current_path, f"{AGENT_ID}", routed)
+                except Exception:
+                    pass
+                return routed
+        except Exception as e:
+            print(f"[router error] agent={AGENT_ID}: {e}")
+
+        # --- 未处理再走 Claude ---
         if system_prompt:
             system = system_prompt
         else:
-            # Use the agent's specific prompt if available, otherwise use default
-            system = SYSTEM_PROMPTS["default"]
-        
-        # Combine the prompt with additional context if provided
+            # 使用默认的 system prompt
+            system = SYSTEM_PROMPTS.get("default", "")
+
+        # 合并附加上下文（如来自 helper 的补充信息）
         full_prompt = prompt
         if additional_context and additional_context.strip():
-            full_prompt = f"ADDITIONAL CONTEXT FRseOM USER: {additional_context}\n\nMESSAGE: {prompt}"
-        
-        print(f"Agent {AGENT_ID}: Calling Claude with prompt: {full_prompt[:50]}...")
+            full_prompt = f"ADDITIONAL CONTEXT FROM USER: {additional_context}\n\nMESSAGE: {prompt}"
+
+        print(f"Agent {AGENT_ID}: Calling Claude with prompt: {full_prompt[:60]}...")
+
+        # 调用 Claude API
         resp = anthropic.messages.create(
-            model="claude-3-5-sonnet-20241022",
+            model=os.getenv("ANTHROPIC_MODEL", "claude-3-haiku-20240307"),
             max_tokens=512,
-            messages=[{"role":"user","content":full_prompt}],
+            messages=[{"role": "user", "content": full_prompt}],
             system=system
         )
+
         response_text = resp.content[0].text
-        
-        # Log the Claude response
+
+        # 记录 Claude 响应
         log_message(conversation_id, current_path, f"Claude {AGENT_ID}", response_text)
-        
+
         return response_text
+
     except APIStatusError as e:
         print(f"Agent {AGENT_ID}: Anthropic API error:", e.status_code, e.message, flush=True)
-        # If we hit a credit limit error, return a fallback message
         if "credit balance is too low" in str(e):
             return f"Agent {AGENT_ID} processed (API credit limit reached): {prompt}"
+
     except Exception as e:
         print(f"Agent {AGENT_ID}: Anthropic SDK error:", e, flush=True)
         traceback.print_exc()
+
     return None
+
 
 def improve_message(message_text: str, conversation_id: str, current_path: str, additional_prompt: str=None) -> str:
     """Improve a message using Claude before forwarding it to the other party."""
@@ -786,4 +1004,6 @@ if __name__ == "__main__":
     print(f"Agent terminal port: {TERMINAL_PORT}")
     print(f"Message improvement feature is {'ENABLED' if IMPROVE_MESSAGES else 'DISABLED'}")
     print(f"Logging conversations to {os.path.abspath(LOG_DIR)}")
-    run_server(AgentBridge(), host="0.0.0.0", port=PORT)
+    
+# ✅ 推荐：优先用 A2A_URL，没设就回退到本机地址
+run_server(AgentBridge(url=os.getenv("A2A_URL", f"http://127.0.0.1:{PORT}/a2a")), host="0.0.0.0", port=PORT)
